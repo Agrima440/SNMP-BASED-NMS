@@ -24,7 +24,9 @@ from poll_queue import JOB_INDEX, JOB_MAPPING
 from netsnmp_engine import NetSnmpError, NetSnmpWorker
 from pysnmp.hlapi.v3arch.asyncio import (
     CommunityData, UsmUserData, ContextData, ObjectIdentity, ObjectType, SnmpEngine,
-    USM_AUTH_HMAC96_SHA, USM_AUTH_HMAC192_SHA256, USM_PRIV_CFB128_AES,
+    USM_AUTH_HMAC96_SHA, USM_AUTH_HMAC128_SHA224, USM_AUTH_HMAC192_SHA256,
+    USM_AUTH_HMAC256_SHA384, USM_AUTH_HMAC384_SHA512,
+    USM_PRIV_CFB128_AES, USM_PRIV_CFB192_AES, USM_PRIV_CFB256_AES,
     UdpTransportTarget, bulk_walk_cmd, get_cmd, walk_cmd,
 )
 
@@ -42,6 +44,7 @@ CREDENTIALS_FILE = collector_path('SNMP_CREDENTIALS_FILE', 'credentials.json')
 OS_URL = os.getenv('OPENSEARCH_URL', 'http://127.0.0.1:9200').rstrip('/')
 INVENTORY = os.getenv('SNMP_INVENTORY_INDEX', 'nms-device-inventory')
 SAMPLES = os.getenv('SNMP_METRICS_INDEX', 'nms-poll-metrics')
+RAW_OBSERVATIONS = os.getenv('SNMP_RAW_OBSERVATIONS_INDEX', 'nms-snmp-observations')
 PROFILE_INDEX = os.getenv('SNMP_PROFILE_INDEX', 'nms-vendor-profiles')
 _VENDOR_PROFILE_CACHE = []
 _VENDOR_PROFILE_CACHE_AT = 0.0
@@ -348,7 +351,7 @@ INTERFACE_MAPPING = {'type': 'nested', 'properties': {
 VENDOR_METRIC_MAPPING = {'type': 'nested', 'properties': {
     'metric_key': {'type': 'keyword'}, 'label': {'type': 'keyword'}, 'value': {'type': 'double'},
     'text_value': {'type': 'keyword'}, 'unit': {'type': 'keyword'}, 'role': {'type': 'keyword'},
-    'profile_id': {'type': 'keyword'},
+    'profile_id': {'type': 'keyword'}, 'source_oid': {'type': 'keyword'},
 }}
 
 def ensure_indices():
@@ -384,6 +387,10 @@ def ensure_indices():
             'cpu_user_percent': {'type': 'float'}, 'cpu_system_percent': {'type': 'float'},
             'cpu_idle_percent': {'type': 'float'}, 'load_1m': {'type': 'float'},
             'load_5m': {'type': 'float'}, 'load_15m': {'type': 'float'},
+        }}},
+        RAW_OBSERVATIONS: {'mappings': {'properties': {
+            'device_id': {'type': 'keyword'}, 'host': {'type': 'ip'}, 'collected_at': {'type': 'date'},
+            'profile_id': {'type': 'keyword'}, 'observations': {'type': 'object', 'enabled': False},
         }}},
     }
     def exists(name):
@@ -428,7 +435,9 @@ async def get_value(engine, auth, target, oid):
         if rendered.startswith(('No Such Object', 'No Such Instance', 'No Such Name')):
             raise RuntimeError('unsupported_oid: requested object is not available')
         return re.sub(r'^[A-Z][A-Z0-9 ]*:\s*', '', rendered)
-    error, status, index, binds = await get_cmd(engine, auth, target, ContextData(), ObjectType(ObjectIdentity(oid)))
+    context_name = target.get('context_name', '') if isinstance(target, dict) else ''
+    transport = target.get('transport', target) if isinstance(target, dict) else target
+    error, status, index, binds = await get_cmd(engine, auth, transport, ContextData(contextName=context_name), ObjectType(ObjectIdentity(oid)))
     if error:
         raise RuntimeError(str(error))
     if status:
@@ -445,7 +454,7 @@ async def walk(engine, auth, target, root_oid, max_rows=10000):
         root_parts = tuple(int(part) for part in root_oid.strip('.').split('.'))
         result = []
         for row in rows:
-            oid_parts = tuple(int(part) for part in row['oid'].strip('.').split('.'))
+            oid_parts = tuple(int(part) for part in normalize_oid_text(row['oid']).strip('.').split('.'))
             if oid_parts[:len(root_parts)] != root_parts or len(oid_parts) <= len(root_parts):
                 continue
             suffix = '.'.join(map(str, oid_parts[len(root_parts):]))
@@ -456,11 +465,13 @@ async def walk(engine, auth, target, root_oid, max_rows=10000):
     rows = []
     row_limit = max(1, min(50000, int(max_rows)))
     start = ObjectType(ObjectIdentity('.'.join(map(str, root_parts))))
+    context_name = target.get('context_name', '') if isinstance(target, dict) else ''
+    transport = target.get('transport', target) if isinstance(target, dict) else target
     message_model = getattr(auth, 'message_processing_model', getattr(auth, 'mpModel', 1))
     if message_model == 0:
-        response_stream = walk_cmd(engine, auth, target, ContextData(), start, lexicographicalMode=False)
+        response_stream = walk_cmd(engine, auth, transport, ContextData(contextName=context_name), start, lexicographicalMode=False)
     else:
-        response_stream = bulk_walk_cmd(engine, auth, target, ContextData(), 0, 25, start, lexicographicalMode=False)
+        response_stream = bulk_walk_cmd(engine, auth, transport, ContextData(contextName=context_name), 0, 25, start, lexicographicalMode=False)
     async for error, status, index, binds in response_stream:
         if error:
             raise RuntimeError(str(error))
@@ -548,6 +559,15 @@ def enterprise_number(sys_object_id):
     number = int(match.group(1)) if match else None
     return number if number not in (None, 0, 4294967295) else None
 
+def normalize_oid_text(value):
+    """Convert Net-SNMP's leading ASN.1 names to numeric OID arcs."""
+    text = str(value or '').strip().lstrip('.')
+    for name, numeric in (('joint-iso-ccitt.', '2.'), ('enterprises.', '1.3.6.1.4.1.'), ('iso.', '1.'), ('ccitt.', '0.')):
+        if text.lower().startswith(name):
+            text = numeric + text[len(name):]
+            break
+    return text
+
 def detect_model(sys_descr):
     """Extract an explicit model token when the agent includes one in sysDescr."""
     description = str(sys_descr or '')
@@ -588,7 +608,7 @@ async def collect_vendor_metrics(engine, auth, target, profile):
                     collected.append({'metric_key': definition['key'] + (f'_{suffix_key}' if suffix_key else ''),
                                       'label': definition.get('label', definition['key']) + (f' · {suffix}' if suffix else ''),
                                       'value': value, 'text_value': None, 'unit': definition.get('unit', ''),
-                                      'role': definition['role'], 'profile_id': profile['id']})
+                                      'role': definition['role'], 'profile_id': profile['id'], 'source_oid': definition['oid'] + ('.' + suffix if suffix else '')})
                 elif definition['value_type'] == 'enum':
                     parsed = parse_numeric(raw)
                     if not isinstance(parsed, (int, float)):
@@ -600,14 +620,14 @@ async def collect_vendor_metrics(engine, auth, target, profile):
                     collected.append({'metric_key': definition['key'] + (f'_{suffix_key}' if suffix_key else ''),
                                       'label': definition.get('label', definition['key']) + (f' · {suffix}' if suffix else ''),
                                       'value': None, 'text_value': text_value, 'unit': definition.get('unit', ''),
-                                      'role': definition['role'], 'profile_id': profile['id']})
+                                      'role': definition['role'], 'profile_id': profile['id'], 'source_oid': definition['oid'] + ('.' + suffix if suffix else '')})
                 else:
                     suffix_key = re.sub(r'[^0-9]+', '_', suffix).strip('_')
                     collected.append({'metric_key': definition['key'] + (f'_{suffix_key}' if suffix_key else ''),
                                       'label': definition.get('label', definition['key']) + (f' · {suffix}' if suffix else ''),
                                       'value': None, 'text_value': str(raw).strip().strip('"'),
                                       'unit': definition.get('unit', ''), 'role': definition['role'],
-                                      'profile_id': profile['id']})
+                                      'profile_id': profile['id'], 'source_oid': definition['oid'] + ('.' + suffix if suffix else '')})
         except Exception as error:
             LOG.debug('Verified vendor metric %s unavailable for %s: %s', definition['key'], profile['id'], error)
     return collected
@@ -871,7 +891,10 @@ def cleanup_metric_history():
     result = os_request('POST', f'/{SAMPLES}/_delete_by_query?conflicts=proceed&refresh=false', {
         'query': {'range': {'collected_at': {'lt': cutoff_iso}}},
     }, timeout=120)
-    LOG.info('Metric retention removed %s documents older than %d days', result.get('deleted', 0), retention_days)
+    raw_result = os_request('POST', f'/{RAW_OBSERVATIONS}/_delete_by_query?conflicts=proceed&refresh=false', {
+        'query': {'range': {'collected_at': {'lt': cutoff_iso}}},
+    }, timeout=120)
+    LOG.info('Metric/raw-observation retention removed %s/%s documents older than %d days', result.get('deleted', 0), raw_result.get('deleted', 0), retention_days)
 
 async def read_sensors(engine, auth, target):
     # Some SNMP agents do not implement ENTITY-SENSOR-MIB; missing subtree is normal.
@@ -914,8 +937,11 @@ def build_snmp_auth(version, credential, device_id='target'):
     if version == '3':
         username = credential.get('username', '')
         security_level = credential.get('security_level', 'authPriv')
-        auth_protocols = {'SHA': USM_AUTH_HMAC96_SHA, 'SHA256': USM_AUTH_HMAC192_SHA256}
-        privacy_protocols = {'AES': USM_PRIV_CFB128_AES}
+        auth_protocols = {'SHA': USM_AUTH_HMAC96_SHA, 'SHA224': USM_AUTH_HMAC128_SHA224,
+                          'SHA256': USM_AUTH_HMAC192_SHA256, 'SHA384': USM_AUTH_HMAC256_SHA384,
+                          'SHA512': USM_AUTH_HMAC384_SHA512}
+        privacy_protocols = {'AES': USM_PRIV_CFB128_AES, 'AES192': USM_PRIV_CFB192_AES,
+                              'AES256': USM_PRIV_CFB256_AES}
         auth_name = credential.get('auth_protocol', 'SHA')
         privacy_name = credential.get('priv_protocol', 'AES')
         if not username:
@@ -948,7 +974,7 @@ class NetSnmpSession:
                 _NATIVE_CLIENTS.add(worker)
         return worker.request(host=target['host'], port=target['port'], version=target['version'],
             credentials=credentials, operation=operation, oid=oid, timeout=target['timeout'],
-            retries=target['retries'], max_rows=max_rows)
+            retries=target['retries'], max_rows=max_rows, context_name=target.get('context_name', ''))
 
 
 def selected_engine():
@@ -985,27 +1011,30 @@ async def poll(device):
     if version in {'1', '2c'} and not credential and secret_name:
         credential = os.getenv(secret_name) or COLLECTOR_ENV.get(secret_name, '')
     engine_name = selected_engine()
+    target_config = {'host': device['host'], 'port': int(device.get('port', 161)), 'version': version,
+                     'timeout': float(device.get('timeout', os.getenv('SNMP_TIMEOUT', '2'))),
+                     'retries': int(device.get('retries', os.getenv('SNMP_RETRIES', '1'))),
+                     'context_name': device.get('context_name', '')}
     if engine_name == 'netsnmp':
         engine = NetSnmpSession()
         auth = credential
-        target = {'host': device['host'], 'port': int(device.get('port', 161)), 'version': version,
-                  'timeout': float(os.getenv('SNMP_TIMEOUT', '2')), 'retries': int(os.getenv('SNMP_RETRIES', '1'))}
+        target = target_config
     else:
         auth = build_snmp_auth(version, credential, device_id)
-        target = await UdpTransportTarget.create(
-            (device['host'], int(device.get('port', 161))),
-            timeout=float(os.getenv('SNMP_TIMEOUT', '2')),
-            retries=int(os.getenv('SNMP_RETRIES', '1')),
-        )
+        target = {**target_config, 'transport': await UdpTransportTarget.create(
+            (device['host'], target_config['port']), timeout=target_config['timeout'], retries=target_config['retries'])}
         engine = SnmpEngine()
     try:
         system = {}
+        raw_observations = []
         for name, oid in SYSTEM_OIDS.items():
             try:
                 system[name] = await get_value(engine, auth, target, oid)
             except Exception as error:
                 system[name] = None
                 LOG.debug('Optional system object %s unavailable on %s: %s', name, device_id, error)
+            if system[name] is not None:
+                raw_observations.append({'name': name, 'oid': oid, 'value': str(system[name]), 'data_type': 'library-rendered', 'source_mib': 'SNMPv2-MIB'})
         if not any(system.get(name) for name in ('sysDescr', 'sysObjectID', 'sysUpTime', 'sysName')):
             raise RuntimeError('SNMP agent responded with no usable system identity objects')
         description = system.get('sysDescr', '')
@@ -1017,7 +1046,13 @@ async def poll(device):
             except Exception as error: LOG.debug('TechRoutes model object unavailable: %s', error)
             try: firmware = str(await get_value(engine, auth, target, TECHROUTES_FIRMWARE_OID)).strip().strip('"')
             except Exception as error: LOG.debug('TechRoutes firmware object unavailable: %s', error)
+            if vendor_model is not None: raw_observations.append({'name': 'trDeviceModel', 'oid': TECHROUTES_MODEL_OID, 'value': vendor_model, 'data_type': 'library-rendered', 'source_mib': 'TECHROUTES-MIB'})
+            if firmware is not None: raw_observations.append({'name': 'trFirmwareVersion', 'oid': TECHROUTES_FIRMWARE_OID, 'value': firmware, 'data_type': 'library-rendered', 'source_mib': 'TECHROUTES-MIB'})
         interface_columns = await read_interface_columns(engine, auth, target)
+        for _root, definitions in IF_COLUMN_ROOTS:
+            for field, column_oid in definitions.items():
+                for row_index, raw_value in interface_columns.get(field, []):
+                    raw_observations.append({'name': field, 'oid': f'{column_oid}.{row_index}', 'value': str(raw_value), 'data_type': 'library-rendered', 'source_mib': 'IF-MIB'})
         addresses_by_ifindex = {}
         try:
             for suffix, value in await walk(engine, auth, target, IP_ADDRESS_IFINDEX):
@@ -1039,10 +1074,18 @@ async def poll(device):
                 LOG.debug('Legacy IP-MIB IPv4 addresses unavailable: %s', error)
         interfaces = merge_interfaces(interface_columns, addresses_by_ifindex)
         sensors = await read_sensors(engine, auth, target)
+        for sensor in sensors:
+            sensor_index = sensor.get('index')
+            for field, column_oid in SENSOR_COLUMNS.items():
+                if sensor.get(field) is not None:
+                    raw_observations.append({'name': field, 'oid': f'{column_oid}.{sensor_index}', 'value': str(sensor[field]), 'data_type': 'library-rendered', 'source_mib': 'ENTITY-SENSOR-MIB'})
         configured_model = device.get('model')
         reported_model = configured_model if configured_model and str(configured_model).strip().lower() != 'unknown' else (vendor_model or detect_model(description))
         profile = match_vendor_profile(await asyncio.to_thread(load_vendor_profiles), enterprise_id, system.get('sysObjectID'), reported_model, description, firmware)
         vendor_metrics = await collect_vendor_metrics(engine, auth, target, profile)
+        for metric in vendor_metrics:
+            raw_value = metric.get('text_value') if metric.get('text_value') is not None else metric.get('value')
+            raw_observations.append({'name': metric.get('metric_key'), 'oid': metric.get('source_oid'), 'value': str(raw_value), 'data_type': 'profile-normalized', 'source_mib': profile.get('mib_name') if profile else None, 'profile_id': profile.get('id') if profile else None})
         resources = await read_standard_resources(
             engine, auth, target, system.get('sysObjectID'), description, vendor_metrics)
         timestamp = utc_now()
@@ -1092,6 +1135,10 @@ async def poll(device):
                   'load_15m': resources['load_15m']}
         os_request('PUT', f'/{INVENTORY}/_doc/{device_id}?refresh=true', info)
         os_request('PUT', f'/{SAMPLES}/_doc/{device_id}-{int(time.time())}', sample)
+        raw_document = {'device_id': device_id, 'host': device['host'], 'collected_at': timestamp,
+                        'profile_id': profile.get('id') if profile else None,
+                        'observations': raw_observations}
+        os_request('PUT', f'/{RAW_OBSERVATIONS}/_doc/{device_id}-{int(time.time())}', raw_document)
         LOG.info('SNMP response from %s (%s): interfaces=%d, cpu=%s%%, memory=%s%%',
                  device_id, device['host'], len(interfaces),
                  resources['cpu_percent'] if resources['cpu_percent'] is not None else 'not reported',

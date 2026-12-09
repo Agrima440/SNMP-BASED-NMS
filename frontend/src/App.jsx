@@ -13,6 +13,8 @@ import DataTable from './components/DataTable';
 import { fetchOrganizationBranches, fetchOrganizations } from './api/organizations';
 import OrganizationManagement from './features/organizations/OrganizationManagement';
 import AccountManagement from './features/accounts/AccountManagement';
+import TrapEvents from './features/traps/TrapEvents';
+import MibRegistry from './features/mibs/MibRegistry';
 import './auth.css';
 import './device-detail.css';
 
@@ -102,9 +104,11 @@ const NAV = [
   { id: 'models', label: 'Model List', icon: Server, group: 'INVENTORY' },
   { id: 'interfaces', label: 'Interfaces', icon: Router, group: 'ANALYSIS' },
   { id: 'performance', label: 'Device Performance', icon: Activity, group: 'ANALYSIS' },
+  { id: 'traps', label: 'Trap Events', icon: Radio, group: 'ANALYSIS' },
   { id: 'onboard', label: 'Onboard Device', icon: Plus, group: 'PROVISIONING' },
   { id: 'org-management', label: 'Org–Branch Management', icon: Building2, group: 'MANAGEMENT', adminOnly: true },
   { id: 'accounts', label: 'Account Management', icon: Users, group: 'MANAGEMENT', adminOnly: true },
+  { id: 'mibs', label: 'MIB Registry', icon: Database, group: 'MANAGEMENT', adminOnly: true },
 ];
 const NAV_GROUPS = ['MONITORING', 'INVENTORY', 'ANALYSIS', 'PROVISIONING', 'MANAGEMENT'];
 const THEME_OPTIONS = [
@@ -238,7 +242,7 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState({});
   const [lastRefreshed, setLastRefreshed] = useState(null);
-  const emptyForm = { name: '', host: '', version: '2c', community: '', username: '', security_level: 'authPriv', auth_protocol: 'SHA', auth_password: '', priv_protocol: 'AES', privacy_password: '', role: 'switch', organization_id: '', branch_id: '', region: '', zone: '', latitude: '', longitude: '', site_address: '', tags: '', poll_seconds: 60 };
+  const emptyForm = { name: '', host: '', version: '2c', port: 161, timeout: 2, retries: 1, context_name: '', community: '', username: '', security_level: 'authPriv', auth_protocol: 'SHA', auth_password: '', priv_protocol: 'AES', privacy_password: '', role: 'switch', vendor: '', model: '', firmware: '', organization_id: '', branch_id: '', region: '', zone: '', latitude: '', longitude: '', site_address: '', tags: '', poll_seconds: 60 };
   const [form, setForm] = useState(emptyForm);
 
   const refresh = useCallback(async () => {
@@ -339,22 +343,54 @@ function App() {
   const upInterfaces = interfaces.filter((item) => item.status === 'up').length;
   const downInterfaces = Math.max(0, interfaces.length - upInterfaces);
 
-  async function saveDevice(event) {
+  async function saveDevice(event, mibFiles = []) {
     event.preventDefault(); setNotice(''); setFormError('');
-    const payload = { ...form, latitude: form.latitude === '' ? null : Number(form.latitude), longitude: form.longitude === '' ? null : Number(form.longitude), poll_seconds: Number(form.poll_seconds), tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean) };
+    const payload = { ...form, port: Number(form.port), timeout: Number(form.timeout), retries: Number(form.retries), latitude: form.latitude === '' ? null : Number(form.latitude), longitude: form.longitude === '' ? null : Number(form.longitude), poll_seconds: Number(form.poll_seconds), tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean) };
     try {
       if (!editingId && payload.version !== '3' && !payload.community.trim()) throw new Error('Enter the device read-only community string.');
       if (!editingId && payload.version === '3' && !payload.username.trim()) throw new Error('Enter the SNMPv3 security username.');
       const response = await apiFetch(`${API}/api/devices${editingId ? `/${encodeURIComponent(editingId)}` : ''}`, { method: editingId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not save device');
-      setNotice(editingId ? 'Device details updated.' : 'Device onboarded. NMS monitoring will begin automatically.'); setForm(emptyForm); setEditingId(''); await refresh(); await loadOrganizations(); setPage('inventory');
+      let uploadMessage = '';
+      if (!editingId && mibFiles.length) {
+        const failed = [];
+        const mibSources = await Promise.all(mibFiles.map(async (file) => ({ file, text: await file.text() })));
+        const moduleNames = new Map(mibSources.map((entry) => [entry.text.match(/^\s*([A-Za-z][A-Za-z0-9-]*)\s+DEFINITIONS\s*::=/im)?.[1], entry]).filter(([name]) => name));
+        const ordered = []; const visited = new Set();
+        const visitMib = (entry) => {
+          const module = entry.text.match(/^\s*([A-Za-z][A-Za-z0-9-]*)\s+DEFINITIONS\s*::=/im)?.[1];
+          if (!module || visited.has(module)) return;
+          visited.add(module);
+          const imports = entry.text.replace(/--[^\r\n]*/g, '').match(/\bIMPORTS\b([\s\S]*?);/i)?.[1] || '';
+          for (const [, dependency] of imports.matchAll(/\bFROM\s+([A-Za-z][A-Za-z0-9-]*)/g)) if (moduleNames.has(dependency)) visitMib(moduleNames.get(dependency));
+          ordered.push(entry);
+        };
+        for (const entry of mibSources) visitMib(entry);
+        for (const { file, text } of ordered) {
+          const query = new URLSearchParams();
+          if (form.vendor?.trim()) query.set('vendor', form.vendor.trim());
+          if (form.model?.trim()) query.set('model', form.model.trim());
+          if (form.vendor?.trim() && form.model?.trim() && form.sys_object_id_prefix?.trim() && form.firmware_regex?.trim()) {
+            query.set('sys_object_id_prefix', form.sys_object_id_prefix.trim()); query.set('firmware_regex', form.firmware_regex.trim());
+            query.set('firmware', form.firmware?.trim() || '');
+          }
+          query.set('device_id', result.id || result.device_id || '');
+          try {
+            setNotice(`Validating MIB ${file.name}…`);
+            const uploaded = await apiFetch(`${API}/api/mibs/${encodeURIComponent(file.name)}?${query}`, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: text });
+            if (!uploaded.ok) { const detail = await uploaded.json().catch(() => ({})); throw new Error(detail.error || `HTTP ${uploaded.status}`); }
+          } catch (uploadError) { failed.push(`${file.name}: ${uploadError.message}`); }
+        }
+        uploadMessage = failed.length ? ` Device saved; MIB upload needs attention: ${failed.join('; ')}` : ` ${mibFiles.length} MIB file(s) validated and registered. Compatibility stays pending/unverified until reviewed.`;
+      }
+      setNotice((editingId ? 'Device details updated.' : 'Device onboarded. NMS monitoring will begin automatically.') + uploadMessage); setForm(emptyForm); setEditingId(''); await refresh(); await loadOrganizations(); setPage('inventory');
     } catch (err) { setFormError(err.message); }
   }
 
   function editDevice(device) {
     setEditingId(device.id);
-    setForm({ name: device.name || device.sys_name || '', host: device.host || '', version: device.snmp_version || '2c', community: '', role: device.role || 'switch', organization_id: device.organization_id || '', branch_id: device.branch_id || '', region: device.region || '', zone: device.zone || '', latitude: device.latitude ?? '', longitude: device.longitude ?? '', site_address: device.site_address || '', tags: (device.tags || []).join(', '), poll_seconds: device.poll_seconds || 60 });
+    setForm({ name: device.name || device.sys_name || '', host: device.host || '', version: device.snmp_version || '2c', port: device.port || 161, timeout: device.timeout ?? 2, retries: device.retries ?? 1, context_name: device.context_name || '', community: '', role: device.role || 'switch', vendor: device.vendor_name || '', model: device.model || '', firmware: device.firmware || '', organization_id: device.organization_id || '', branch_id: device.branch_id || '', region: device.region || '', zone: device.zone || '', latitude: device.latitude ?? '', longitude: device.longitude ?? '', site_address: device.site_address || '', tags: (device.tags || []).join(', '), poll_seconds: device.poll_seconds || 60 });
     setFormError(''); setPage('onboard');
   }
 
@@ -423,13 +459,15 @@ function App() {
 
         {page === 'interfaces' && <><section className="kpi-grid compact-kpis"><KPI icon={Router} label="INTERFACES FOUND" value={interfaces.length} note="Unique interfaces across managed devices" tone="blue"/><KPI icon={ArrowUp} label="OPERATIONAL UP" value={upInterfaces} note="Interfaces reporting as up" tone="green"/><KPI icon={ArrowDown} label="DOWN / OTHER" value={downInterfaces} note="Includes interfaces not reporting up" tone="amber"/><KPI icon={Signal} label="SPEED REPORTED" value={interfaces.filter((item) => item.speed_bps).length} note="Speed provided by device" tone="violet"/></section><section className="panel page-panel"><div className="panel-toolbar"><div><h2>Interface inventory <span className="count-pill">{visibleInterfaces.length}</span></h2><p>Interface addresses and current link traffic across managed devices.</p></div><div className="toolbar-filters"><label className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search interface or device"/></label><select value={interfaceTarget} onChange={(event) => setInterfaceTarget(event.target.value)}><option value="all">All devices</option>{devices.map((device) => <option value={device.id} key={device.id}>{device.sys_name || device.name}</option>)}</select></div></div><InterfacesTable interfaces={visibleInterfaces} onOpen={openDevice}/></section></>}
 
+        {page === 'traps' && <TrapEvents apiFetch={apiFetch} apiBase={API}/> }
+        {page === 'mibs' && authRole === 'admin' && <MibRegistry apiFetch={apiFetch} apiBase={API}/>}
         {page === 'performance' && <><div className="performance-controls"><label><span>DEVICE</span><select value={activeDevice?.id || ''} onChange={(event) => { setActiveId(event.target.value); setPerformanceInterface(''); }}>{devices.map((device) => <option value={device.id} key={device.id}>{device.sys_name || device.name} · {device.host}</option>)}</select></label><label><span>INTERFACE RATE</span><select value={selectedPerformanceInterface?.interface_key || ''} onChange={(event) => setPerformanceInterface(event.target.value)}>{performanceInterfaces.map((item) => <option value={item.interface_key} key={item.interface_key}>{item.ifName || item.ifDescr}</option>)}</select></label><div className="time-range"><span className="range-active">Recent samples</span><span>Poll interval: 60 sec</span></div></div><div className="performance-grid"><MetricChart title="CPU utilization" subtitle="Recent device readings" data={deviceSamples} field="cpu_percent" color="#416fce"/><MetricChart title="Memory used" subtitle="Physical memory" data={deviceSamples} field="memory_percent" color="#14a77a"/><MetricChart title="Load average · 1 minute" subtitle="Recent device reading" data={deviceSamples} field="load_1m" color="#c88721" unit="" max={Math.max(1, ...deviceSamples.map((sample) => Number(sample.load_1m) || 0))}/><MetricChart title={`Receive rate · ${selectedPerformanceInterface?.ifName || 'interface'}`} subtitle="Traffic rate" data={interfaceSamples} field="interface_rx_bps" color="#7d5bc6" unit=" bps" max={Math.max(1, ...interfaceSamples.map((sample) => Number(sample.interface_rx_bps) || 0))}/><MetricChart title={`Transmit rate · ${selectedPerformanceInterface?.ifName || 'interface'}`} subtitle="Traffic rate" data={interfaceSamples} field="interface_tx_bps" color="#d26a61" unit=" bps" max={Math.max(1, ...interfaceSamples.map((sample) => Number(sample.interface_tx_bps) || 0))}/></div><div className="panel note-panel"><ShieldCheck size={17}/><span>Traffic rates are shown for each interface. Select one interface to inspect its trend.</span></div></>}
 
         {page === 'oids' && <section className="panel page-panel"><div className="panel-toolbar"><div><h2>OID coverage library</h2><p>Cross-vendor baseline and extension candidates derived from the workbook evidence.</p></div><label className="search-box"><Search size={16}/><input value={oidSearch} onChange={(event) => setOidSearch(event.target.value)} placeholder="Search OID, MIB or metric"/></label></div><div className="oid-summary"><div><b>2</b><span>lab agents captured</span></div><div><b>3</b><span>verified MIB groups</span></div><div><b>2</b><span>unverified private branches</span></div><p>Snapshots in the workbook are reference evidence. Live values always come from the collector.</p></div><div className="table-scroll"><table className="data-table oid-table"><thead><tr><th>GROUP</th><th>OBJECT</th><th>OID</th><th>MIB</th><th>LAB EVIDENCE</th><th>COLLECTOR USE</th></tr></thead><tbody>{OID_ROWS.filter((row) => `${row.group} ${row.object} ${row.oid} ${row.mib} ${row.use}`.toLowerCase().includes(oidSearch.toLowerCase())).map((row) => <tr key={row.group}><td><b>{row.group}</b></td><td>{row.object}</td><td><code>{row.oid}</code></td><td>{row.mib}</td><td><span className={`coverage ${row.className}`}>{row.support}</span></td><td className="oid-use">{row.use}</td></tr>)}</tbody></table></div><div className="oid-warning"><AlertTriangle size={17}/><span><b>Do not walk the entire enterprise tree.</b> The workbook records a timeout on the LTE agent. Keep polling to documented subtrees and only add private OIDs after their meaning and performance are confirmed.</span></div></section>}
 
         {page === 'data' && <DataModelPage configuredCount={devices.length} devices={devices} interfaces={interfaces} samples={samples} />}
 
-        {page === 'device' && activeDevice && <DevicePage device={activeDevice} samples={deviceSamples} onBack={() => showPage('inventory')} onEdit={() => editDevice(activeDevice)} onDelete={() => deleteDevice(activeDevice)}/>}
+        {page === 'device' && activeDevice && <DevicePage device={activeDevice} samples={deviceSamples} apiFetch={apiFetch} apiBase={API} onBack={() => showPage('inventory')} onEdit={() => editDevice(activeDevice)} onDelete={() => deleteDevice(activeDevice)}/>}
         {page === 'device' && !activeDevice && <div className="empty-state large-empty"><span className="empty-symbol"><Server size={21}/></span><b>No device selected</b><span>Onboard a device and wait for its first successful SNMP poll.</span><button className="button button-primary" onClick={openOnboard}><Plus size={15}/> Onboard device</button></div>}
         {loading && !devices.length && page !== 'oids' && page !== 'data' && <div className="loading-note"><RefreshCw size={15}/> Connecting to the NMS API…</div>}
         <footer className="app-footer"><span>© 2026 Systrome Networks. All rights reserved.</span><span>SNMP Controller</span></footer>
@@ -514,7 +552,13 @@ function InterfacesTable({ interfaces, onOpen }) {
   return <DataTable title="Interfaces" columns={columns} rows={interfaces} rowKey={(i) => `${i.device_id}-${i.interface_key}`} className="interface-data" emptyState={<div className="empty-state"><span className="empty-symbol"><Router size={21}/></span><b>No interface rows returned</b><span>Wait for a successful SNMP poll or verify IF-MIB access on the agent.</span></div>}/>;
 }
 
-function DevicePage({ device, samples, onBack, onEdit, onDelete }) {
+function DevicePage({ device, samples, apiFetch, apiBase, onBack, onEdit, onDelete }) {
+  const [rawSnapshot, setRawSnapshot] = useState(null);
+  useEffect(() => {
+    let current = true;
+    apiFetch(`${apiBase}/api/devices/${encodeURIComponent(device.id)}/observations`).then((response) => response.ok ? response.json() : null).then((data) => { if (current) setRawSnapshot(data); }).catch(() => { if (current) setRawSnapshot(null); });
+    return () => { current = false; };
+  }, [device.id, apiBase, apiFetch]);
   const interfaceRows = normalizeInterfaces(device.interfaces);
   const vendorMetrics = Array.isArray(device.vendor_metrics) ? device.vendor_metrics : [];
   return <>
@@ -524,6 +568,7 @@ function DevicePage({ device, samples, onBack, onEdit, onDelete }) {
     <div className="detail-grid-layout"><section className="panel page-panel"><div className="panel-toolbar"><div><h2>Device information</h2><p>Identity, health provenance and site details from the device and NMS inventory</p></div></div><div className="identity-grid"><Identity label="Host name" value={device.sys_name}/><Identity label="Description" value={device.sys_descr}/><Identity label="Device type" value={device.role}/><Identity label="Vendor / PEN" value={`${device.vendor_name || 'Unknown'}${device.enterprise_number != null ? ` · ${device.enterprise_number}` : ''}`}/><Identity label="Product identifier" value={device.sys_object_id}/><Identity label="Model / firmware" value={[device.model, device.firmware].filter((value) => value && value !== 'Unknown').join(' · ')}/><Identity label="Serial number" value={device.serial_number}/><Identity label="SNMP version" value={device.snmp_version}/><Identity label="CPU source" value={device.cpu_source}/><Identity label="Memory source" value={device.memory_source}/><Identity label="Contact" value={device.sys_contact}/><Identity label="Device-reported location" value={device.sys_location}/><Identity label="Organization" value={device.organization}/><Identity label="Branch" value={device.branch}/><Identity label="Region / zone" value={[device.region, device.zone].filter(Boolean).join(' / ')}/><Identity label="Site address" value={device.site_address}/><Identity label="Map coordinates" value={device.latitude != null && device.longitude != null ? `${device.latitude}, ${device.longitude}` : null}/><Identity label="Configured poll interval" value={device.poll_seconds ? `${device.poll_seconds} seconds` : null}/><Identity label="Last successful poll" value={when(device.last_seen)}/><Identity label="Last polling attempt" value={when(device.last_attempt)}/><Identity label="Consecutive poll failures" value={device.consecutive_failures}/><Identity label="Down since" value={device.down_since ? when(device.down_since) : null}/></div>{device.last_error && <div className="device-last-error"><AlertTriangle size={15}/><span><b>Last poll error</b>{device.last_error}</span></div>}</section>
       <div className="chart-stack"><MetricChart title="CPU history" subtitle="Recent samples" data={samples} field="cpu_percent" color="#416fce"/><MetricChart title="Memory history" subtitle="Recent samples" data={samples} field="memory_percent" color="#14a77a"/></div></div>
     {vendorMetrics.length > 0 && <section className="panel page-panel vendor-metrics-panel"><div className="panel-toolbar"><div><h2>Additional device metrics</h2><p>Values exposed by the detected model profile{device.vendor_profile_name ? ` · ${device.vendor_profile_name}` : ''}</p></div><span className="count-pill">{vendorMetrics.length}</span></div><div className="vendor-metric-grid">{vendorMetrics.map((metric) => <div className="vendor-metric-card" key={metric.metric_key}><span>{metric.label || metric.metric_key}</span><b>{metric.value == null ? (metric.text_value || 'Not reported') : `${number(metric.value)}${metric.unit ? ` ${metric.unit}` : ''}`}</b></div>)}</div></section>}
+    <section className="panel page-panel"><div className="panel-toolbar"><div><h2>Raw SNMP observations <span className="count-pill">{rawSnapshot?.observations?.length || 0}</span></h2><p>Latest successful poll · OID and MIB provenance where known. Values are decoded by the SNMP library.</p></div><span className="muted">{when(rawSnapshot?.collected_at)}</span></div>{rawSnapshot?.observations?.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>OBJECT</th><th>OID</th><th>VALUE</th><th>DATA SOURCE</th></tr></thead><tbody>{rawSnapshot.observations.slice(0, 500).map((item, index) => <tr key={`${item.oid}-${index}`}><td>{item.name || 'SNMP object'}</td><td><code>{item.oid || '—'}</code></td><td className="trap-value">{item.value ?? '—'}</td><td>{item.source_mib || 'Standard / profile data'}{item.profile_id ? ` · ${item.profile_id}` : ''}</td></tr>)}</tbody></table>{rawSnapshot.observations.length > 500 && <p className="table-note">Showing 500 of {rawSnapshot.observations.length} observations; the complete snapshot remains in OpenSearch.</p>}</div> : <div className="sensor-empty">Raw OID snapshots will appear after the next successful collector poll.</div>}</section>
     <section className="panel page-panel"><div className="panel-toolbar"><div><h2>Interfaces <span className="count-pill">{interfaceRows.length}</span></h2><p>Interface IP address, link state, speed, and receive/transmit traffic.</p></div></div><InterfacesTable interfaces={interfaceRows.map((item) => ({ ...item, device_id: device.id, device_name: device.sys_name || device.name, host: device.host }))} onOpen={() => {}}/></section>
     <section className="panel page-panel"><div className="panel-toolbar"><div><h2>Environmental sensors <span className="count-pill">{device.sensors?.length || 0}</span></h2><p>Temperature and other sensor readings reported by this device.</p></div></div>{device.sensors?.length ? <div className="sensor-list">{device.sensors.map((sensor) => <div key={sensor.index}><b>{sensor.name}</b><span>{sensor.type_name === 'celsius' && sensor.value_normalized != null ? `${number(sensor.value_normalized)} °C` : `${sensor.value_normalized ?? sensor.value_raw ?? '—'} ${sensor.units || ''}`}</span><small>{sensor.type_name} · {sensor.status || 'Status not reported'}</small></div>)}</div> : <div className="sensor-empty">Environmental sensor readings are not available from this device.</div>}</section>
   </>;

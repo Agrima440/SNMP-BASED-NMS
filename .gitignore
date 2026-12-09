@@ -14,3 +14,5 @@ core.*
 frontend/node_modules/
 frontend/dist/
 backend/node_modules/
+/.runtime/
+/logs/

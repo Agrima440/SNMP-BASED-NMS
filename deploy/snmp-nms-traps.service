@@ -1,0 +1,26 @@
+[Unit]
+Description=SNMP NMS notification receiver
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=snmpnms
+Group=snmpnms
+WorkingDirectory=/opt/snmp-nms/collector
+EnvironmentFile=-/opt/snmp-nms/collector/.env
+ExecStart=/opt/snmp-nms/collector/.venv/bin/python /opt/snmp-nms/collector/trap_receiver.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

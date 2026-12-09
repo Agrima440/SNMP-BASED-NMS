@@ -8,7 +8,7 @@ import { createHash, createHmac, timingSafeEqual, createCipheriv, createDecipher
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import './config/env.js';
-import { branchIndex, inventoryIndex, mibIndex, metricsIndex, organizationIndex, os, osUrl, profileIndex, targetIndex, userIndex } from './config/database.js';
+import { branchIndex, inventoryIndex, mibIndex, metricsIndex, organizationIndex, os, osUrl, profileIndex, rawObservationIndex, targetIndex, trapIndex, userIndex } from './config/database.js';
 import { createOrganizationController } from './controllers/organizationController.js';
 import { createDeviceController } from './controllers/deviceController.js';
 import { createDeviceRouter } from './routes/deviceRoutes.js';
@@ -170,7 +170,10 @@ function inspectMib(source) {
       status: body.match(/\bSTATUS\s+(\S+)/)?.[1] || null,
       oid_assignment: match[3].trim().replace(/\s+/g, ' ') });
   }
-  return { module_name: module[1], object_count: objects.length, objects };
+  const identityBody = source.match(/\b[A-Za-z][A-Za-z0-9-]*\s+MODULE-IDENTITY\b([\s\S]*?)::=/i)?.[1] || '';
+  const revisions = [...identityBody.matchAll(/REVISION\s+"([^"]+)"([\s\S]*?)(?=\bREVISION\s+"|$)/gi)].map((item) => ({ revision: item[1], description: item[2].match(/DESCRIPTION\s+"([^"]*)"/i)?.[1] || null }));
+  return { module_name: module[1], module_last_updated: identityBody.match(/LAST-UPDATED\s+"([^"]+)"/i)?.[1] || null,
+    revisions, object_count: objects.length, objects };
 }
 function validateProfileDocument(profile) {
   if (!profile || typeof profile !== 'object' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(profile.id || '') ||
@@ -255,12 +258,16 @@ function validateMibCompile(moduleName, sources) {
 
 app.put('/api/mibs/:filename', requireRole('admin'), express.raw({ type: ['text/plain', 'application/octet-stream'], limit: '2mb' }), async (req, res, next) => {
   try {
-    const { vendor, model, sys_object_id_prefix, firmware_regex, firmware = '', notes = '' } = req.query;
-    if (typeof vendor !== 'string' || !vendor.trim() || typeof model !== 'string' || !model.trim() || !validOid(sys_object_id_prefix) || typeof firmware_regex !== 'string' || !firmware_regex.trim() || firmware_regex.length > 256) {
-      return res.status(400).json({ error: 'Supply vendor, exact model, numeric sysObjectID prefix, and firmware_regex compatibility metadata.' });
+    const { vendor = '', model = '', sys_object_id_prefix = '', firmware_regex = '', firmware = '', notes = '', device_id = '', profile_id = '' } = req.query;
+    if (![vendor, model, sys_object_id_prefix, firmware_regex, firmware, notes, device_id, profile_id].every((value) => typeof value === 'string')) return res.status(400).json({ error: 'MIB metadata parameters must each be provided once as plain text.' });
+    const hasCompatibility = Boolean(sys_object_id_prefix || firmware_regex.trim());
+    if (hasCompatibility && (!vendor.trim() || !model.trim() || !validOid(sys_object_id_prefix) || !firmware_regex.trim() || firmware_regex.length > 256)) {
+      return res.status(400).json({ error: 'Compatibility metadata must include vendor, exact model, numeric sysObjectID prefix, and firmware_regex together. Otherwise omit all four and keep the MIB unverified.' });
     }
-    try { new RegExp(firmware_regex, 'i'); } catch { return res.status(400).json({ error: 'firmware_regex is invalid.' }); }
-    if (['.*', '.+', '^.*$', '^.+$'].includes(firmware_regex.trim())) return res.status(400).json({ error: 'firmware_regex must identify tested firmware versions, not match every release.' });
+    if (hasCompatibility) {
+      try { new RegExp(firmware_regex, 'i'); } catch { return res.status(400).json({ error: 'firmware_regex is invalid.' }); }
+      if (['.*', '.+', '^.*$', '^.+$'].includes(firmware_regex.trim())) return res.status(400).json({ error: 'firmware_regex must identify tested firmware versions, not match every release.' });
+    }
     if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Upload the MIB file as the raw request body.' });
     const source = req.body.toString('utf8');
     if (source.includes('\u0000') || source.includes('\uFFFD')) return res.status(400).json({ error: 'MIB must be valid UTF-8 or ASCII text.' });
@@ -269,34 +276,52 @@ app.put('/api/mibs/:filename', requireRole('admin'), express.raw({ type: ['text/
     if (requestedName !== info.module_name) return res.status(400).json({ error: `Filename module ${requestedName} does not match declared module ${info.module_name}.` });
     const sources = await mibSourcesWithDependencies(info.module_name, source);
     const compileResult = await validateMibCompile(info.module_name, sources);
-    if (typeof firmware !== 'string' || typeof notes !== 'string' || vendor.length > 120 || model.length > 120 || firmware.length > 120 || notes.length > 1000) return res.status(400).json({ error: 'Compatibility metadata exceeds allowed length.' });
-    const id = createHash('sha256').update(`${info.module_name}\0${vendor.trim()}\0${model.trim()}\0${sys_object_id_prefix}\0${firmware_regex}\0${firmware.trim()}`).digest('hex');
-    const doc = { ...info, vendor: vendor.trim(), model: model.trim(), firmware: firmware.trim(),
-      sys_object_id_prefix: sys_object_id_prefix.replace(/^\./, ''), firmware_regex, notes: notes.trim(), source,
+    if (vendor.length > 120 || model.length > 120 || firmware.length > 120 || notes.length > 1000 || device_id.length > 128 || profile_id.length > 80) return res.status(400).json({ error: 'Compatibility metadata exceeds allowed length.' });
+    let profileLink = null;
+    if (profile_id) {
+      try { profileLink = (await os.get({ index: profileIndex, id: profile_id })).body._source; }
+      catch (error) { if (error.statusCode === 404) return res.status(400).json({ error: 'The requested vendor profile does not exist.' }); throw error; }
+      const match = profileLink.match || {};
+      if (String(profileLink.vendor || match.vendor || '').toLowerCase() !== vendor.toLowerCase() || String(profileLink.model || match.model || '').toLowerCase() !== model.toLowerCase() ||
+          String(match.sys_object_id_prefix || '').replace(/^\./, '') !== sys_object_id_prefix.replace(/^\./, '') || String(match.firmware_regex || '') !== firmware_regex) {
+        return res.status(400).json({ error: 'MIB compatibility fields must match the linked vendor profile exactly.' });
+      }
+    }
+    const id = createHash('sha256').update(`${info.module_name}\0${vendor.trim()}\0${model.trim()}\0${sys_object_id_prefix}\0${firmware_regex}\0${firmware.trim()}\0${createHash('sha256').update(req.body).digest('hex')}`).digest('hex');
+    const doc = { ...info, vendor: vendor.trim() || null, model: model.trim() || null, firmware: firmware.trim(),
+      device_id: device_id || null, vendor_profile_id: profile_id || null,
+      sys_object_id_prefix: sys_object_id_prefix ? sys_object_id_prefix.replace(/^\./, '') : null, firmware_regex: firmware_regex || null, notes: notes.trim(), source,
       source_sha256: createHash('sha256').update(req.body).digest('hex'),
-      compatibility_status: 'pending', lifecycle_state: 'pending', parser_status: 'valid', resolved_dependencies: compileResult.resolved_dependencies,
+      compatibility_status: hasCompatibility ? 'pending' : 'unverified', lifecycle_state: 'pending', parser_status: 'valid', resolved_dependencies: compileResult.resolved_dependencies,
+      oid_definitions: compileResult.oid_definitions || [], oid_lookup: (compileResult.oid_definitions || []).map((definition) => definition.oid),
       created_by: req.user.sub, uploaded_at: new Date().toISOString() };
     const exists = await os.indices.exists({ index: mibIndex });
-    if (!exists.body) await os.indices.create({ index: mibIndex, body: { mappings: { properties: {
+    const mibProperties = {
       module_name: { type: 'keyword' }, vendor: { type: 'keyword' }, model: { type: 'keyword' }, firmware: { type: 'keyword' },
-      sys_object_id_prefix: { type: 'keyword' }, compatibility_status: { type: 'keyword' }, uploaded_at: { type: 'date' },
-      source_sha256: { type: 'keyword' }, source: { type: 'text', index: false }, objects: { type: 'object', enabled: false }, object_count: { type: 'integer' }
-    } } } });
+      device_id: { type: 'keyword' }, vendor_profile_id: { type: 'keyword' },
+      sys_object_id_prefix: { type: 'keyword' }, compatibility_status: { type: 'keyword' }, lifecycle_state: { type: 'keyword' }, uploaded_at: { type: 'date' },
+      source_sha256: { type: 'keyword' }, source: { type: 'text', index: false }, objects: { type: 'object', enabled: false }, object_count: { type: 'integer' },
+      revisions: { type: 'object', enabled: false }, module_last_updated: { type: 'keyword' },
+      oid_definitions: { type: 'object', enabled: false }, oid_lookup: { type: 'keyword' }
+    };
+    if (!exists.body) await os.indices.create({ index: mibIndex, body: { mappings: { properties: mibProperties } } });
+    else await os.indices.putMapping({ index: mibIndex, body: { properties: mibProperties } });
     await os.index({ index: mibIndex, id, body: doc, refresh: true });
     audit('mib_uploaded', { username: req.user.sub, module: doc.module_name, vendor: doc.vendor, model: doc.model, source_sha256: doc.source_sha256 });
     res.status(201).json({ saved: true, registry_id: id, module_name: doc.module_name, vendor: doc.vendor, model: doc.model, object_count: doc.object_count,
       compatibility_status: doc.compatibility_status, resolved_dependencies: doc.resolved_dependencies,
-      note: 'Syntax and dependencies validated. Compatibility remains pending until a matching device and firmware are verified.' });
+      note: hasCompatibility ? 'Syntax and dependencies validated. Compatibility remains pending until a matching device and firmware are verified.' : 'Syntax and dependencies validated. Device compatibility is unverified; no vendor OIDs will be activated.' });
   } catch (error) { if (error.statusCode === 409) return res.status(409).json({ error: 'MIB registry index is being created; retry the upload.' }); next(error); }
 });
 
 app.get('/api/mibs', requireRole('operator', 'admin'), async (req, res, next) => {
   try {
     const { vendor, model } = req.query;
-    if (!vendor || !model) return res.status(400).json({ error: 'Filter MIBs by both vendor and exact model.' });
-    const { body } = await os.search({ index: mibIndex, size: 100, body: { query: { bool: { filter: [
-      { term: { vendor: vendor.trim() } }, { term: { model: model.trim() } }
-    ] } }, sort: [{ uploaded_at: 'desc' }] } });
+    if ((vendor && typeof vendor !== 'string') || (model && typeof model !== 'string')) return res.status(400).json({ error: 'Vendor/model filters must be plain text.' });
+    const filters = [];
+    if (vendor?.trim()) filters.push({ term: { vendor: vendor.trim() } });
+    if (model?.trim()) filters.push({ term: { model: model.trim() } });
+    const { body } = await os.search({ index: mibIndex, size: 200, body: { query: filters.length ? { bool: { filter: filters } } : { match_all: {} }, sort: [{ uploaded_at: 'desc' }] } });
     res.json(body.hits.hits.map(({ _id, _source }) => ({ ..._source, registry_id: _id, source: undefined })));
   } catch (error) { if (error.statusCode === 404) return res.json([]); next(error); }
 });
@@ -584,6 +609,14 @@ app.get('/api/devices/:id/metrics', async (req, res, next) => {
   } catch (error) { if (error.statusCode === 404) return res.json([]); next(error); }
 });
 
+app.get('/api/devices/:id/observations', requireRole('viewer', 'operator', 'admin'), async (req, res, next) => {
+  try {
+    const { body } = await os.search({ index: rawObservationIndex, size: 1, body: { query: { term: { device_id: req.params.id } }, sort: [{ collected_at: 'desc' }] } });
+    const latest = body.hits.hits[0]?._source;
+    res.json(latest || null);
+  } catch (error) { if (error.statusCode === 404) return res.json(null); next(error); }
+});
+
 app.get('/api/metrics', async (req, res, next) => {
   try {
     const targets = await readTargets();
@@ -595,6 +628,15 @@ app.get('/api/metrics', async (req, res, next) => {
     const query = requestedId ? { term: { device_id: requestedId } } : { terms: { device_id: configuredIds } };
     const { body } = await os.search({ index: metrics, size: limit, body: { query, sort: [{ collected_at: { order: 'desc' } }] } });
     res.json(body.hits.hits.map(({ _source }) => _source).reverse());
+  } catch (error) { if (error.statusCode === 404) return res.json([]); next(error); }
+});
+
+app.get('/api/traps', requireRole('viewer', 'operator', 'admin'), async (req, res, next) => {
+  try {
+    const limit = Math.min(500, Math.max(1, Number.parseInt(req.query.limit || '100', 10) || 100));
+    const query = req.query.source ? { term: { source_ip: req.query.source } } : { match_all: {} };
+    const { body } = await os.search({ index: trapIndex, size: limit, body: { query, sort: [{ received_at: 'desc' }] } });
+    res.json(body.hits.hits.map(({ _id, _source }) => ({ id: _id, ..._source })));
   } catch (error) { if (error.statusCode === 404) return res.json([]); next(error); }
 });
 

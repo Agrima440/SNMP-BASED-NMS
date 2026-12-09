@@ -358,3 +358,11 @@ At a one-minute cadence, 10,000 devices produce about 10,000 device poll documen
 - RFC 3433 defines ENTITY-SENSOR-MIB and explains that sensor values need type, scale and precision: [RFC Editor](https://www.rfc-editor.org/rfc/rfc3433).
 - Net-SNMP explains GETNEXT-based walks and examples: [snmpwalk tutorial](https://www.net-snmp.org/wiki/index.php/TUT%3Asnmpwalk).
 - PySNMP 7.1's asyncio API used by the collector: [official documentation](https://docs.lextudio.com/pysnmp/v7.1/docs/pysnmp-hlapi-tutorial).
+
+## Local application and trap receiver
+
+For one-command local startup, setup, trap forwarding, MIB upload and manager explanation, see [Local run and traps](docs/LOCAL_RUN_AND_TRAPS.md). The collector/service file-by-file responsibility map is [here](docs/COLLECTOR_FILE_MAP.md). From the project root, copy `.env.example` to `.env`, check `./nms.sh doctor`, then run `./nms.sh start`. Use `./nms.sh status`, `./nms.sh logs`, and `./nms.sh stop` to operate the app. The launcher relies on the configured OpenSearch service and does not spawn a second OpenSearch process.
+
+The dedicated `collector/trap_receiver.py` receives notifications independently from the poller and stores them in `nms-trap-events`; `GET /api/traps` and the React Trap Events page expose received records. The local default port is unprivileged UDP 1162. Standard UDP/162 delivery requires a manually configured local redirect or port capability. The launcher never invokes sudo. Trap receiver implementation and UI have code now, but end-to-end receipt, SNMPv3 notifications and the device-to-laptop route must be confirmed with an actual incoming packet before claiming device trap delivery verified.
+
+The existing MIB `PUT /api/mibs/:filename` registry is wired to optional MIB files on Add Device. The raw ASN.1 source and source checksum remain in OpenSearch, parsed object metadata is retained without dynamic mapping, and missing compatibility evidence remains unverified. An uploaded MIB alone does not activate its OIDs.

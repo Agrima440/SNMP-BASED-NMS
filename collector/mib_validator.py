@@ -14,7 +14,8 @@ def main():
     request = json.load(sys.stdin)
     sources = request.get('sources', {})
     module_name = request['module_name']
-    compiler = MibCompiler(SmiStarParser(), JsonCodeGen(), CallbackWriter(lambda _m, _d, _c: None))
+    compiled = {}
+    compiler = MibCompiler(SmiStarParser(), JsonCodeGen(), CallbackWriter(lambda module, data, _ctx: compiled.update({module: data})))
     compiler.addSources(CallbackReader(lambda module, _context: sources.get(module)))
     compiler.addSearchers(StubSearcher(*JsonCodeGen.baseMibs))
     results = compiler.compile(module_name)
@@ -24,7 +25,21 @@ def main():
         print(json.dumps({'valid': False, 'module_name': module_name, 'statuses': normalized,
                           'error': f'MIB compilation failed: {result}'}))
         return 1
+    oid_definitions = []
+    try:
+        generated = json.loads(compiled.get(module_name, '{}'))
+        for symbol, definition in generated.items():
+            if not isinstance(definition, dict) or not isinstance(definition.get('oid'), str):
+                continue
+            syntax = definition.get('syntax')
+            oid_definitions.append({'name': definition.get('name') or symbol, 'oid': definition['oid'],
+                'object_class': definition.get('class'), 'data_type': syntax.get('type') if isinstance(syntax, dict) else None,
+                'access': definition.get('maxaccess'), 'status': definition.get('status'),
+                'units': definition.get('units'), 'description': definition.get('description')})
+    except (TypeError, ValueError):
+        oid_definitions = []
     print(json.dumps({'valid': True, 'module_name': module_name, 'statuses': normalized,
+                      'oid_definitions': oid_definitions,
                       'resolved_dependencies': sorted(name for name in normalized if name != module_name)}))
     return 0
 

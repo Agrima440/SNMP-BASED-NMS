@@ -38,7 +38,7 @@ class NetSnmpWorker:
 
     def request(self, *, host, port=161, version="2c", credentials,
                       operation="get", oid, timeout=2, retries=1,
-                      max_rows=10000, max_repetitions=25):
+                      max_rows=10000, max_repetitions=25, context_name=""):
         if operation not in {"get", "getnext", "getbulk", "walk"}:
             raise ValueError("Unsupported SNMP operation")
         request_id = next(self.ids)
@@ -47,6 +47,7 @@ class NetSnmpWorker:
         host_address = f"[{host}]:{int(port)}" if ":" in host and not host.startswith("[") else f"{host}:{int(port)}"
         payload = {"id": request_id, "host": host_address, "version": version,
                    "credentials": credentials, "operation": operation, "oid": oid,
+                   "context_name": context_name,
                    "timeout_us": int(float(timeout) * 1_000_000), "retries": int(retries),
                    "max_rows": int(max_rows), "max_repetitions": int(max_repetitions)}
         with self.lock:

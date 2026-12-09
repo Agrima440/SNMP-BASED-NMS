@@ -20,3 +20,5 @@ export const organizationIndex = process.env.SNMP_ORGANIZATION_INDEX || 'nms-org
 export const branchIndex = process.env.SNMP_BRANCH_INDEX || 'nms-branches';
 export const targetIndex = process.env.SNMP_DEVICE_TARGET_INDEX || 'nms-device-targets';
 export const userIndex = process.env.SNMP_USER_INDEX || 'nms-users';
+export const trapIndex = process.env.SNMP_TRAP_INDEX || 'nms-trap-events';
+export const rawObservationIndex = process.env.SNMP_RAW_OBSERVATIONS_INDEX || 'nms-snmp-observations';

@@ -21,6 +21,15 @@ class PersistentWorkerTests(unittest.TestCase):
         self.assertEqual(value, "simulator")
         self.assertEqual(rows, [("1.0", "simulator")])
 
+    def test_netsnmp_iso_oid_prefix_is_normalized_before_walk_indexing(self):
+        engine = collector.NetSnmpSession()
+        target = {"host": "192.0.2.4", "port": 161, "version": "2c", "timeout": 2, "retries": 1}
+        engine.request = lambda auth, target, operation, oid, max_rows=10000: [
+            {"oid": "iso.3.6.1.2.1.1.1.0", "value": "STRING: simulator"}
+        ]
+        rows = asyncio.run(collector.walk(engine, "community", target, "1.3.6.1.2.1.1"))
+        self.assertEqual(rows, [("1.0", "simulator")])
+
     def test_json_lines_request_and_response_over_persistent_child(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "worker.py"

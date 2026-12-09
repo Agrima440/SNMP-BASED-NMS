@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 const targetMapping = { properties: {
   id: { type: 'keyword' }, record_type: { type: 'keyword' }, name: { type: 'keyword' }, host: { type: 'ip' }, port: { type: 'integer' },
   version: { type: 'keyword' }, credential_id: { type: 'keyword' }, role: { type: 'keyword' },
+  timeout: { type: 'float' }, retries: { type: 'integer' }, context_name: { type: 'keyword' },
+  vendor: { type: 'keyword' }, model: { type: 'keyword' }, firmware: { type: 'keyword' },
   organization_id: { type: 'keyword' }, organization: { type: 'keyword' },
   branch_id: { type: 'keyword' }, branch: { type: 'keyword' },
   region: { type: 'keyword' }, zone: { type: 'keyword' }, latitude: { type: 'float' }, longitude: { type: 'float' },

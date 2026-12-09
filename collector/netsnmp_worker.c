@@ -72,17 +72,20 @@ static netsnmp_session *open_session(struct json_object *req, char *err, size_t 
         if (strcmp(level, "noAuthNoPriv")) {
             const char *auth = strval(cred, "auth_protocol", "SHA");
             if (!*strval(cred, "auth_password", "")) { snprintf(err, errlen, "SNMPv3 authentication password is required"); return NULL; }
-            if (strcmp(auth, "SHA") && strcmp(auth, "SHA256")) { snprintf(err, errlen, "unsupported authentication protocol"); return NULL; }
+            if (strcmp(auth, "SHA") && strcmp(auth, "SHA224") && strcmp(auth, "SHA256") && strcmp(auth, "SHA384") && strcmp(auth, "SHA512")) { snprintf(err, errlen, "unsupported authentication protocol"); return NULL; }
             if (!strcmp(level, "authPriv") && !*strval(cred, "privacy_password", "")) {
                 snprintf(err, errlen, "SNMPv3 privacy password is required"); return NULL;
             }
-            if (!strcmp(level, "authPriv") && strcmp(strval(cred, "priv_protocol", "AES"), "AES")) {
+            const char *priv = strval(cred, "priv_protocol", "AES");
+            if (!strcmp(level, "authPriv") && strcmp(priv, "AES") && strcmp(priv, "AES192") && strcmp(priv, "AES256")) {
                 snprintf(err, errlen, "unsupported privacy protocol"); return NULL;
             }
         }
     }
     netsnmp_session session; snmp_sess_init(&session);
     session.peername = strdup(host);
+    session.contextName = strdup(strval(req, "context_name", ""));
+    session.contextNameLen = strlen(session.contextName ? session.contextName : "");
     session.timeout = (long)intval(req, "timeout_us", 2000000);
     session.retries = intval(req, "retries", 1);
     if (!strcmp(version, "1")) {
@@ -97,9 +100,9 @@ static netsnmp_session *open_session(struct json_object *req, char *err, size_t 
         const char *level = strval(cred, "security_level", "authPriv");
         session.version = SNMP_VERSION_3;
         session.securityName = strdup(strval(cred, "username", ""));
-        if (!session.peername || !session.securityName) {
+        if (!session.peername || !session.securityName || !session.contextName) {
             snprintf(err, errlen, "could not allocate SNMP session configuration");
-            free(session.peername); free(session.securityName); return NULL;
+            free(session.peername); free(session.securityName); free(session.contextName); return NULL;
         }
         session.securityNameLen = strlen(session.securityName ? session.securityName : "");
         if (!strcmp(level, "noAuthNoPriv")) session.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
@@ -112,32 +115,50 @@ static netsnmp_session *open_session(struct json_object *req, char *err, size_t 
             session.securityAuthKeyLen = USM_AUTH_KU_LEN;
             session.securityAuthProto = (oid *)usmHMACSHA1AuthProtocol;
             session.securityAuthProtoLen = OID_LENGTH(usmHMACSHA1AuthProtocol);
-            if (!strcmp(auth, "SHA256")) {
+            if (!strcmp(auth, "SHA224")) {
+                session.securityAuthProto = (oid *)usmHMAC128SHA224AuthProtocol;
+                session.securityAuthProtoLen = OID_LENGTH(usmHMAC128SHA224AuthProtocol);
+            } else if (!strcmp(auth, "SHA256")) {
                 session.securityAuthProto = (oid *)usmHMAC192SHA256AuthProtocol;
                 session.securityAuthProtoLen = OID_LENGTH(usmHMAC192SHA256AuthProtocol);
+            } else if (!strcmp(auth, "SHA384")) {
+                session.securityAuthProto = (oid *)usmHMAC256SHA384AuthProtocol;
+                session.securityAuthProtoLen = OID_LENGTH(usmHMAC256SHA384AuthProtocol);
+            } else if (!strcmp(auth, "SHA512")) {
+                session.securityAuthProto = (oid *)usmHMAC384SHA512AuthProtocol;
+                session.securityAuthProtoLen = OID_LENGTH(usmHMAC384SHA512AuthProtocol);
             } else if (strcmp(auth, "SHA")) { snprintf(err, errlen, "unsupported authentication protocol"); return NULL; }
             if (generate_Ku(session.securityAuthProto, session.securityAuthProtoLen,
                             (u_char *)pass, strlen(pass), session.securityAuthKey,
                             &session.securityAuthKeyLen) != SNMPERR_SUCCESS) {
                 snprintf(err, errlen, "could not derive SNMPv3 authentication key");
-                free(session.peername); free(session.securityName); return NULL;
+                free(session.peername); free(session.securityName); free(session.contextName); return NULL;
             }
             if (!strcmp(level, "authPriv")) {
                 const char *privpass = strval(cred, "privacy_password", "");
                 session.securityPrivProto = (oid *)usmAESPrivProtocol;
                 session.securityPrivProtoLen = OID_LENGTH(usmAESPrivProtocol);
+                const char *priv = strval(cred, "priv_protocol", "AES");
+                if (!strcmp(priv, "AES192")) {
+                    session.securityPrivProto = (oid *)usmAES192PrivProtocol;
+                    session.securityPrivProtoLen = OID_LENGTH(usmAES192PrivProtocol);
+                } else if (!strcmp(priv, "AES256")) {
+                    session.securityPrivProto = (oid *)usmAES256PrivProtocol;
+                    session.securityPrivProtoLen = OID_LENGTH(usmAES256PrivProtocol);
+                }
                 session.securityPrivKeyLen = USM_PRIV_KU_LEN;
                 if (generate_Ku(session.securityAuthProto, session.securityAuthProtoLen,
                                 (u_char *)privpass, strlen(privpass), session.securityPrivKey,
                                 &session.securityPrivKeyLen) != SNMPERR_SUCCESS) {
                     snprintf(err, errlen, "could not derive SNMPv3 privacy key");
-                    free(session.peername); free(session.securityName); return NULL;
+                    free(session.peername); free(session.securityName); free(session.contextName); return NULL;
                 }
             }
         }
     } else { snprintf(err, errlen, "unsupported SNMP version"); return NULL; }
     netsnmp_session *opened = snmp_open(&session);
     free(session.peername);
+    free(session.contextName);
     free(session.community);
     free(session.securityName);
     return opened;
@@ -167,9 +188,9 @@ static struct json_object *handle(struct json_object *req) {
     oid cursor[MAX_OID_LEN]; size_t cursorlen = rootlen; memcpy(cursor, root, rootlen * sizeof(oid));
     while (!done && json_object_array_length(rows) < (size_t)max_rows) {
         int walk_uses_bulk = !strcmp(op, "walk") && strcmp(strval(req, "version", "2c"), "1");
-        int command = !strcmp(op, "get") ? SNMP_MSG_GET :
-            ((!strcmp(op, "getnext") || !strcmp(op, "walk")) && !walk_uses_bulk ? SNMP_MSG_GETNEXT :
-             ((!strcmp(op, "getbulk") || walk_uses_bulk) ? SNMP_MSG_GETBULK : -1));
+        int command = !strcmp(op, "get") ? (int)SNMP_MSG_GET :
+            ((!strcmp(op, "getnext") || !strcmp(op, "walk")) && !walk_uses_bulk ? (int)SNMP_MSG_GETNEXT :
+             ((!strcmp(op, "getbulk") || walk_uses_bulk) ? (int)SNMP_MSG_GETBULK : -1));
         netsnmp_pdu *pdu = command == -1 ? NULL : snmp_pdu_create(command);
         if (!pdu || pdu->command == -1) { if (pdu) snmp_free_pdu(pdu); status_error = 1; snprintf(err, sizeof(err), "unsupported operation"); break; }
         if (!strcmp(op, "getbulk") || walk_uses_bulk) {
@@ -200,7 +221,14 @@ static struct json_object *handle(struct json_object *req) {
         netsnmp_variable_list *v = response->variables;
         if (!v) done = 1;
         for (; v; v = v->next_variable) {
-            if (v->type == SNMP_ENDOFMIBVIEW || v->type == SNMP_NOSUCHOBJECT || v->type == SNMP_NOSUCHINSTANCE) { done = 1; break; }
+            if (v->type == SNMP_NOSUCHOBJECT || v->type == SNMP_NOSUCHINSTANCE) {
+                if (!strcmp(op, "get")) {
+                    status_error = 1; error_code = "unsupported_oid";
+                    snprintf(err, sizeof(err), "requested OID is not implemented by the agent");
+                }
+                done = 1; break;
+            }
+            if (v->type == SNMP_ENDOFMIBVIEW) { done = 1; break; }
             if (!strcmp(op, "walk")) {
                 if (v->name_length <= rootlen || snmp_oid_compare(v->name, rootlen, root, rootlen) != 0) { done = 1; break; }
             }
