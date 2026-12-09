@@ -1,0 +1,16 @@
+.env
+**/.env
+**/.env.local
+collector/devices.json
+collector/credentials.json
+collector/credentials.json.tmp
+collector/.venv/
+collector/__pycache__/
+**/__pycache__/
+*.py[cod]
+collector/netsnmp-worker
+core
+core.*
+frontend/node_modules/
+frontend/dist/
+backend/node_modules/

@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "id": "systrome-se228c",
+      "name": "Systrome SE228C",
+      "match": {
+        "vendor": "Systrome Networks",
+        "model": "SE228C",
+        "enterprise_number": 47700,
+        "sys_object_id_prefix": "1.3.6.1.4.1.47700.1.266",
+        "model_regex": "^SE228C$",
+        "firmware_regex": "FIRMWARE_VERSION_REPLACE_AFTER_LAB_TEST"
+      },
+      "metrics": [
+        {
+          "key": "memory_utilization",
+          "label": "Memory utilization",
+          "oid": "1.3.6.1.4.1.47700.9.48.1.0",
+          "operation": "get",
+          "value_type": "number",
+          "role": "memory_percent",
+          "unit": "%",
+          "multiplier": 1,
+          "offset": 0,
+          "status": "verified",
+          "verification_note": "Lab value was compared with the device GUI. Confirm model and firmware coverage with the vendor before broad deployment."
+        }
+      ]
+    }
+  ]
+}
