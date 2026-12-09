@@ -67,7 +67,12 @@ def schedule_device_poll(os_request, device_id, due_at, payload, interval_second
         "job_id": job_id, "device_id": device_id, "job_type": "poll", "state": "pending",
         "due_at": due_at, "lease_owner": None, "lease_until": None, "attempts": 0,
         "max_attempts": 3, "schedule_bucket": bucket, "payload": payload, "created_at": now, "updated_at": now}}
-    result = os_request("POST", f"/{index}/_update/{job_id}?refresh=true", body)
+    try:
+        result = os_request("POST", f"/{index}/_update/{job_id}?retry_on_conflict=3&refresh=true", body)
+    except RuntimeError as error:
+        if "HTTP 409" in str(error):
+            return None
+        raise
     return job_id if result.get("result") != "noop" else None
 
 
@@ -92,7 +97,12 @@ def renew(os_request, job_id, worker_id, lease_seconds=60, index=JOB_INDEX):
       } else { ctx.op='none'; }
     """, "params": {"owner": worker_id, "now": now_ms,
                     "until": now_ms + int(lease_seconds * 1000)}}}
-    result = os_request("POST", f"/{index}/_update/{job_id}?refresh=true", body)
+    try:
+        result = os_request("POST", f"/{index}/_update/{job_id}?retry_on_conflict=3&refresh=true", body)
+    except RuntimeError as error:
+        if "HTTP 409" in str(error):
+            return False
+        raise
     return result.get("result") != "noop"
 
 
@@ -115,7 +125,12 @@ def claim(os_request, job_id, worker_id, lease_seconds=60, index=JOB_INDEX):
         ctx._source.attempts += 1; ctx._source.updated_at=Instant.ofEpochMilli(params.now).toString();
       } else { ctx.op='none'; }
     """, "params": {"now": now_ms, "until": now_ms + int(lease_seconds * 1000), "owner": worker_id}}}
-    result = os_request("POST", f"/{index}/_update/{job_id}?_source=true&refresh=true", body)
+    try:
+        result = os_request("POST", f"/{index}/_update/{job_id}?_source=true&retry_on_conflict=3&refresh=true", body)
+    except RuntimeError as error:
+        if "HTTP 409" in str(error):
+            return None
+        raise
     if result.get("result") == "noop":
         return None
     source = result.get("get", {}).get("_source")
@@ -134,5 +149,10 @@ def finish(os_request, job_id, worker_id, error=None, retry_at=None, index=JOB_I
       } else { ctx.op='none'; }
     """, "params": {"owner": worker_id, "state": state, "now": int(time.time()*1000),
                     "error": str(error)[:350] if error else None, "retry_at": retry_at}}}
-    result = os_request("POST", f"/{index}/_update/{job_id}?refresh=true", body)
+    try:
+        result = os_request("POST", f"/{index}/_update/{job_id}?retry_on_conflict=3&refresh=true", body)
+    except RuntimeError as error:
+        if "HTTP 409" in str(error):
+            return False
+        raise
     return result.get("result") != "noop"

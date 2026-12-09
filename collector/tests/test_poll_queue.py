@@ -20,6 +20,18 @@ class DurableQueueTests(unittest.TestCase):
         self.assertIn("_update/job-1", request.call_args.args[1])
         self.assertIn("lease_owner=params.owner", request.call_args.args[2]["script"]["source"])
 
+    def test_concurrent_claim_conflict_is_treated_as_lost_race(self):
+        request = Mock(side_effect=RuntimeError("OpenSearch HTTP 409: version conflict"))
+        self.assertIsNone(poll_queue.claim(request, "job-1", "worker-b"))
+        self.assertIn("retry_on_conflict=3", request.call_args.args[1])
+
+    def test_concurrent_schedule_conflict_is_retryable_noop(self):
+        request = Mock(side_effect=RuntimeError("OpenSearch HTTP 409: version conflict"))
+        result = poll_queue.schedule_device_poll(request, "device-1", "2026-01-01T00:00:00Z",
+                                                  {"device": {"id": "device-1"}}, 60)
+        self.assertIsNone(result)
+        self.assertIn("retry_on_conflict=3", request.call_args.args[1])
+
     def test_expired_worker_lease_is_reclaimed_or_exhausted(self):
         request = Mock(return_value={"result": "updated", "get": {"_source": {
             "state": "leased", "lease_owner": "worker-b", "attempts": 2}}})
