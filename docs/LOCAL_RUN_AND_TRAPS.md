@@ -10,7 +10,7 @@ The local controller uses the already configured OpenSearch instance; it never l
 4. Build native Net-SNMP with `./collector/build_netsnmp_worker.sh` when using `SNMP_ENGINE=netsnmp` or `auto`.
 5. Run `./nms.sh doctor`, then `./nms.sh start`.
 
-Commands: `./nms.sh stop`, `./nms.sh restart`, `./nms.sh status`, `./nms.sh logs [api|frontend|collector|traps]`. Runtime PID files are in ignored `.runtime/`; per-service logs are in ignored `logs/`. Stop sends SIGTERM to each service process group and allows up to 15 seconds for shutdown. Do not run two copies of the script from different checkouts against the same API ports.
+Commands: `./nms.sh stop`, `./nms.sh restart`, `./nms.sh status`, `./nms.sh logs [api|frontend|collector|traps]`. Runtime PID files are in ignored `.runtime/`; per-service logs are in ignored `logs/`. Stop sends SIGTERM to launcher-managed process groups and allows up to 15 seconds for shutdown. A process that was already started from another terminal is reported as externally managed and is left alone; stop it in that terminal before handing it over to `nms.sh`. Do not run two copies of the script from different checkouts against the same API ports.
 
 OpenSearch must be reachable at `OPENSEARCH_URL`. If it is unavailable, readiness checks fail and the application does not report ready. `auto` selects the native helper only if its executable exists; otherwise it logs that PySNMP was selected. `netsnmp` fails explicitly if the helper is not executable.
 
