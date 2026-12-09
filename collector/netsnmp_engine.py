@@ -17,8 +17,8 @@ class NetSnmpError(RuntimeError):
 class NetSnmpWorker:
     """Synchronous persistent helper client; keep one instance per polling thread."""
     def __init__(self, executable=None, timeout=10):
-        self.executable = executable or os.getenv(
-            "NETSNMP_WORKER", str(Path(__file__).with_name("netsnmp-worker")))
+        self.executable = executable or os.getenv("NETSNMP_WORKER") or str(
+            Path(__file__).with_name("netsnmp-worker"))
         self.timeout = timeout
         self.process = None
         self.lock = threading.RLock()

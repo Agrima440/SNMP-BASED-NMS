@@ -981,7 +981,7 @@ def selected_engine():
     configured = os.getenv('SNMP_ENGINE', 'pysnmp').strip().lower()
     if configured not in {'pysnmp', 'netsnmp', 'auto'}:
         raise RuntimeError('SNMP_ENGINE must be pysnmp, netsnmp, or auto')
-    binary = os.getenv('NETSNMP_WORKER', str(ROOT / 'netsnmp-worker'))
+    binary = os.getenv('NETSNMP_WORKER') or str(ROOT / 'netsnmp-worker')
     cache_key = (configured, binary)
     if cache_key in _ENGINE_SELECTION_CACHE:
         return _ENGINE_SELECTION_CACHE[cache_key]

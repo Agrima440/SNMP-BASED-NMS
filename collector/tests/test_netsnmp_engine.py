@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 import asyncio
+from unittest.mock import patch
 from pathlib import Path
 
 import collector
@@ -10,6 +11,11 @@ from netsnmp_engine import NetSnmpError, NetSnmpWorker
 
 
 class PersistentWorkerTests(unittest.TestCase):
+    def test_empty_worker_environment_uses_default_binary_path(self):
+        with patch.dict("os.environ", {"NETSNMP_WORKER": ""}, clear=False):
+            client = NetSnmpWorker()
+        self.assertEqual(client.executable, str(Path(collector.__file__).with_name("netsnmp-worker")))
+
     def test_collector_get_and_walk_dispatch_through_native_engine_facade(self):
         engine = collector.NetSnmpSession()
         target = {"host": "192.0.2.4", "port": 161, "version": "2c", "timeout": 2, "retries": 1}
